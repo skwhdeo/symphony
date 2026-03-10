@@ -342,15 +342,22 @@ Fields:
 
 - `kind` (string)
   - Required for dispatch.
-  - Current supported value: `linear`
+  - Current supported values: `linear`, `github`
 - `endpoint` (string)
   - Default for `tracker.kind == "linear"`: `https://api.linear.app/graphql`
 - `api_key` (string)
   - May be a literal token or `$VAR_NAME`.
   - Canonical environment variable for `tracker.kind == "linear"`: `LINEAR_API_KEY`.
+  - Canonical environment variable for `tracker.kind == "github"`: `GITHUB_TOKEN`.
   - If `$VAR_NAME` resolves to an empty string, treat the key as missing.
 - `project_slug` (string)
   - Required for dispatch when `tracker.kind == "linear"`.
+- `owner` (string)
+  - Required for dispatch when `tracker.kind == "github"`.
+- `repo` (string)
+  - Required for dispatch when `tracker.kind == "github"`.
+- `state_labels` (map string -> string)
+  - Optional workflow-state to GitHub label mapping for `tracker.kind == "github"`.
 - `active_states` (list of strings or comma-separated string)
   - Default: `Todo`, `In Progress`
 - `terminal_states` (list of strings or comma-separated string)
@@ -544,17 +551,21 @@ Validation checks:
 - Workflow file can be loaded and parsed.
 - `tracker.kind` is present and supported.
 - `tracker.api_key` is present after `$` resolution.
-- `tracker.project_slug` is present when required by the selected tracker kind.
+- tracker-specific target fields are present when required by the selected tracker kind
+  (`project_slug` for Linear, `owner`/`repo` for GitHub).
 - `codex.command` is present and non-empty.
 
 ### 6.4 Config Fields Summary (Cheat Sheet)
 
 This section is intentionally redundant so a coding agent can implement the config layer quickly.
 
-- `tracker.kind`: string, required, currently `linear`
+- `tracker.kind`: string, required, currently `linear | github`
 - `tracker.endpoint`: string, default `https://api.linear.app/graphql` when `tracker.kind=linear`
-- `tracker.api_key`: string or `$VAR`, canonical env `LINEAR_API_KEY` when `tracker.kind=linear`
+- `tracker.api_key`: string or `$VAR`, canonical env `LINEAR_API_KEY` when `tracker.kind=linear`, `GITHUB_TOKEN` when `tracker.kind=github`
 - `tracker.project_slug`: string, required when `tracker.kind=linear`
+- `tracker.owner`: string, required when `tracker.kind=github`
+- `tracker.repo`: string, required when `tracker.kind=github`
+- `tracker.state_labels`: map string -> string, optional when `tracker.kind=github`
 - `tracker.active_states`: list/string, default `Todo, In Progress`
 - `tracker.terminal_states`: list/string, default `Closed, Cancelled, Canceled, Duplicate, Done`
 - `polling.interval_ms`: integer, default `30000`
@@ -1177,6 +1188,21 @@ Important:
 A non-Linear implementation may change transport details, but the normalized outputs must match the
 domain model in Section 4.
 
+### 11.2.1 Query Semantics (GitHub Issues)
+
+GitHub-specific requirements for `tracker.kind == "github"`:
+
+- `tracker.kind == "github"`
+- REST endpoint (default `https://api.github.com`)
+- Auth token sent in `Authorization: Bearer <token>` header
+- `tracker.owner` + `tracker.repo` define the tracked issue scope
+- Candidate issue queries must ignore pull request payloads returned by issue-list endpoints
+- `tracker.state_labels` may be used to map workflow states onto GitHub labels while GitHub issue
+  `state` remains `open`/`closed`
+- Pagination required for repository issue listing
+- Page size default: `100`
+- Network timeout: `30000 ms`
+
 ### 11.3 Normalization Rules
 
 Candidate issue normalization should produce fields listed in Section 4.1.1.
@@ -1216,8 +1242,9 @@ Symphony does not require first-class tracker write APIs in the orchestrator.
 - The service remains a scheduler/runner and tracker reader.
 - Workflow-specific success often means "reached the next handoff state" (for example
   `Human Review`) rather than tracker terminal state `Done`.
-- If the optional `linear_graphql` client-side tool extension is implemented, it is still part of
-  the agent toolchain rather than orchestrator business logic.
+- If optional tracker-specific client-side tools are implemented (for example `linear_graphql` or a
+  GitHub issue-management tool), they remain part of the agent toolchain rather than orchestrator
+  business logic.
 
 ## 12. Prompt Construction and Context Assembly
 
@@ -1942,7 +1969,7 @@ Unless otherwise noted, Sections 17.1 through 17.7 are `Core Conformance`. Bulle
 - Invalid YAML front matter returns typed error
 - Front matter non-map returns typed error
 - Config defaults apply when optional values are missing
-- `tracker.kind` validation enforces currently supported kind (`linear`)
+- `tracker.kind` validation enforces currently supported kinds (`linear`, `github`)
 - `tracker.api_key` works (including `$VAR` indirection)
 - `$VAR` resolution works for tracker API key and path values
 - `~` path expansion works
@@ -2100,7 +2127,7 @@ Use the same validation profiles as Section 17:
   implementation details.
 - TODO: Add first-class tracker write APIs (comments/state transitions) in the orchestrator instead
   of only via agent tools.
-- TODO: Add pluggable issue tracker adapters beyond Linear.
+- TODO: Extend tracker adapters beyond Linear and GitHub when additional tracker backends are needed.
 
 ### 18.3 Operational Validation Before Production (Recommended)
 

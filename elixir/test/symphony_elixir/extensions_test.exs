@@ -4,6 +4,8 @@ defmodule SymphonyElixir.ExtensionsTest do
   import Phoenix.ConnTest
   import Phoenix.LiveViewTest
 
+  alias SymphonyElixir.GitHub.Adapter, as: GitHubAdapter
+  alias SymphonyElixir.GitHub.Client, as: GitHubClient
   alias SymphonyElixir.Linear.Adapter
   alias SymphonyElixir.Tracker.Memory
 
@@ -36,6 +38,42 @@ defmodule SymphonyElixir.ExtensionsTest do
         _ ->
           Process.get({__MODULE__, :graphql_result})
       end
+    end
+  end
+
+  defmodule FakeGitHubClient do
+    def fetch_candidate_issues do
+      send(self(), :github_fetch_candidate_issues_called)
+      {:ok, [:github_candidate]}
+    end
+
+    def fetch_issues_by_states(states) do
+      send(self(), {:github_fetch_issues_by_states_called, states})
+      {:ok, states}
+    end
+
+    def fetch_issue_states_by_ids(issue_ids) do
+      send(self(), {:github_fetch_issue_states_by_ids_called, issue_ids})
+      {:ok, issue_ids}
+    end
+
+    def get_issue(issue_id) do
+      send(self(), {:github_get_issue_called, issue_id})
+      Process.get({__MODULE__, :issue_result})
+    end
+
+    def create_comment(issue_id, body) do
+      send(self(), {:github_create_comment_called, issue_id, body})
+      Process.get({__MODULE__, :create_comment_result}, {:ok, %{}})
+    end
+
+    def update_issue(issue_id, attrs) do
+      send(self(), {:github_update_issue_called, issue_id, attrs})
+      Process.get({__MODULE__, :update_issue_result}, {:ok, %{}})
+    end
+
+    def label_names(issue) do
+      GitHubClient.label_names(issue)
     end
   end
 
@@ -79,12 +117,19 @@ defmodule SymphonyElixir.ExtensionsTest do
 
   setup do
     linear_client_module = Application.get_env(:symphony_elixir, :linear_client_module)
+    github_client_module = Application.get_env(:symphony_elixir, :github_client_module)
 
     on_exit(fn ->
       if is_nil(linear_client_module) do
         Application.delete_env(:symphony_elixir, :linear_client_module)
       else
         Application.put_env(:symphony_elixir, :linear_client_module, linear_client_module)
+      end
+
+      if is_nil(github_client_module) do
+        Application.delete_env(:symphony_elixir, :github_client_module)
+      else
+        Application.put_env(:symphony_elixir, :github_client_module, github_client_module)
       end
     end)
 
@@ -205,6 +250,27 @@ defmodule SymphonyElixir.ExtensionsTest do
     assert SymphonyElixir.Tracker.adapter() == Adapter
   end
 
+  test "tracker delegates to github adapter" do
+    Application.put_env(:symphony_elixir, :github_client_module, FakeGitHubClient)
+
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_kind: "github",
+      tracker_api_token: "github-token",
+      tracker_owner: "octo-org",
+      tracker_repo: "octo-repo",
+      tracker_state_labels: %{"Todo" => "todo", "Done" => "done"}
+    )
+
+    assert Config.tracker_kind() == "github"
+    assert SymphonyElixir.Tracker.adapter() == GitHubAdapter
+    assert {:ok, [:github_candidate]} = SymphonyElixir.Tracker.fetch_candidate_issues()
+    assert_receive :github_fetch_candidate_issues_called
+    assert {:ok, ["Todo"]} = SymphonyElixir.Tracker.fetch_issues_by_states(["Todo"])
+    assert_receive {:github_fetch_issues_by_states_called, ["Todo"]}
+    assert {:ok, ["123"]} = SymphonyElixir.Tracker.fetch_issue_states_by_ids(["123"])
+    assert_receive {:github_fetch_issue_states_by_ids_called, ["123"]}
+  end
+
   test "linear adapter delegates reads and validates mutation responses" do
     Application.put_env(:symphony_elixir, :linear_client_module, FakeLinearClient)
 
@@ -317,6 +383,57 @@ defmodule SymphonyElixir.ExtensionsTest do
     )
 
     assert {:error, :issue_update_failed} = Adapter.update_issue_state("issue-1", "Odd")
+  end
+
+  test "github adapter delegates reads and translates issue state updates" do
+    Application.put_env(:symphony_elixir, :github_client_module, FakeGitHubClient)
+
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_kind: "github",
+      tracker_api_token: "github-token",
+      tracker_owner: "octo-org",
+      tracker_repo: "octo-repo",
+      tracker_state_labels: %{
+        "Todo" => "todo",
+        "In Progress" => "in-progress",
+        "Done" => "done"
+      }
+    )
+
+    Process.put(
+      {FakeGitHubClient, :issue_result},
+      {:ok,
+       %{
+         "number" => 123,
+         "state" => "open",
+         "labels" => [%{"name" => "backend"}, %{"name" => "todo"}]
+       }}
+    )
+
+    assert :ok = GitHubAdapter.create_comment("123", "hello github")
+    assert_receive {:github_create_comment_called, "123", "hello github"}
+
+    assert :ok = GitHubAdapter.update_issue_state("123", "In Progress")
+    assert_receive {:github_get_issue_called, "123"}
+
+    assert_receive {:github_update_issue_called, "123", attrs}
+    assert attrs["state"] == "open"
+    assert Enum.sort(attrs["labels"]) == Enum.sort(["backend", "in-progress"])
+
+    Process.put(
+      {FakeGitHubClient, :issue_result},
+      {:ok,
+       %{
+         "number" => 123,
+         "state" => "open",
+         "labels" => [%{"name" => "backend"}, %{"name" => "in-progress"}]
+       }}
+    )
+
+    assert :ok = GitHubAdapter.update_issue_state("123", "Done")
+    assert_receive {:github_update_issue_called, "123", terminal_attrs}
+    assert terminal_attrs["state"] == "closed"
+    assert Enum.sort(terminal_attrs["labels"]) == Enum.sort(["backend", "done"])
   end
 
   test "phoenix observability api preserves state, issue, and refresh responses" do

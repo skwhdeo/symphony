@@ -22,6 +22,36 @@ defmodule SymphonyElixir.Codex.DynamicToolTest do
     assert description =~ "Linear"
   end
 
+  test "tool_specs advertises the github rest contract for github workflows" do
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_kind: "github",
+      tracker_api_token: "github-token",
+      tracker_owner: "octo-org",
+      tracker_repo: "octo-repo"
+    )
+
+    assert [
+             %{
+               "description" => description,
+               "inputSchema" => %{
+                 "properties" => %{
+                   "operation" => _,
+                   "issue_number" => _,
+                   "comment_id" => _,
+                   "body" => _,
+                   "state" => _,
+                   "labels" => _
+                 },
+                 "required" => ["operation"],
+                 "type" => "object"
+               },
+               "name" => "github_rest"
+             }
+           ] = DynamicTool.tool_specs()
+
+    assert description =~ "GitHub"
+  end
+
   test "unsupported tools return a failure payload with the supported tool list" do
     response = DynamicTool.execute("not_a_real_tool", %{})
 
@@ -38,6 +68,30 @@ defmodule SymphonyElixir.Codex.DynamicToolTest do
              "error" => %{
                "message" => ~s(Unsupported dynamic tool: "not_a_real_tool".),
                "supportedTools" => ["linear_graphql"]
+             }
+           }
+  end
+
+  test "unsupported tools report github_rest as the supported tool for github workflows" do
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_kind: "github",
+      tracker_api_token: "github-token",
+      tracker_owner: "octo-org",
+      tracker_repo: "octo-repo"
+    )
+
+    response = DynamicTool.execute("not_a_real_tool", %{})
+
+    assert [
+             %{
+               "text" => text
+             }
+           ] = response["contentItems"]
+
+    assert Jason.decode!(text) == %{
+             "error" => %{
+               "message" => ~s(Unsupported dynamic tool: "not_a_real_tool".),
+               "supportedTools" => ["github_rest"]
              }
            }
   end
@@ -353,8 +407,118 @@ defmodule SymphonyElixir.Codex.DynamicToolTest do
 
     assert Jason.decode!(text) == %{
              "error" => %{
-               "message" => "Linear GraphQL tool execution failed.",
+               "message" => "Dynamic tool execution failed.",
                "reason" => ":boom"
+             }
+           }
+  end
+
+  test "github_rest routes supported operations through the injected client" do
+    test_pid = self()
+
+    response =
+      DynamicTool.execute(
+        "github_rest",
+        %{"operation" => "get_issue", "issue_number" => 123},
+        github_client: fn operation, payload, opts ->
+          send(test_pid, {:github_client_called, operation, payload, opts})
+          {:ok, %{"number" => 123, "title" => "Fix me"}}
+        end
+      )
+
+    assert_received {:github_client_called, "get_issue", %{"issue_number" => 123}, []}
+    assert response["success"] == true
+
+    assert [
+             %{
+               "text" => text
+             }
+           ] = response["contentItems"]
+
+    assert Jason.decode!(text) == %{"number" => 123, "title" => "Fix me"}
+  end
+
+  test "github_rest validates required issue identifiers and update fields" do
+    missing_issue =
+      DynamicTool.execute(
+        "github_rest",
+        %{"operation" => "get_issue"},
+        github_client: fn _operation, _payload, _opts ->
+          flunk("github client should not be called when issue_number is missing")
+        end
+      )
+
+    assert [
+             %{
+               "text" => missing_issue_text
+             }
+           ] = missing_issue["contentItems"]
+
+    assert Jason.decode!(missing_issue_text) == %{
+             "error" => %{
+               "message" => "`github_rest` requires `issue_number` for this operation."
+             }
+           }
+
+    missing_update_fields =
+      DynamicTool.execute(
+        "github_rest",
+        %{"operation" => "update_issue", "issue_number" => 123},
+        github_client: fn _operation, _payload, _opts ->
+          flunk("github client should not be called when update fields are missing")
+        end
+      )
+
+    assert [
+             %{
+               "text" => missing_update_fields_text
+             }
+           ] = missing_update_fields["contentItems"]
+
+    assert Jason.decode!(missing_update_fields_text) == %{
+             "error" => %{
+               "message" => "`github_rest.update_issue` requires at least one of `body`, `state`, or `labels`."
+             }
+           }
+  end
+
+  test "github_rest formats auth and transport failures" do
+    missing_token =
+      DynamicTool.execute(
+        "github_rest",
+        %{"operation" => "get_issue", "issue_number" => 123},
+        github_client: fn _operation, _payload, _opts -> {:error, :missing_github_api_token} end
+      )
+
+    assert [
+             %{
+               "text" => missing_token_text
+             }
+           ] = missing_token["contentItems"]
+
+    assert Jason.decode!(missing_token_text) == %{
+             "error" => %{
+               "message" => "Symphony is missing GitHub auth. Set `tracker.api_key` in `WORKFLOW.md` or export `GITHUB_TOKEN`."
+             }
+           }
+
+    status_error =
+      DynamicTool.execute(
+        "github_rest",
+        %{"operation" => "get_issue", "issue_number" => 123},
+        github_client: fn _operation, _payload, _opts -> {:error, {:github_api_status, 502}} end
+      )
+
+    assert [
+             %{
+               "text" => status_error_text
+             }
+           ] = status_error["contentItems"]
+
+    assert Jason.decode!(status_error_text) == %{
+             "error" => %{
+               "message" => "GitHub Issues request failed with HTTP 502.",
+               "status" => 502
              }
            }
   end

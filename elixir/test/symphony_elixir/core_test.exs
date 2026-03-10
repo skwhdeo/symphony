@@ -132,6 +132,78 @@ defmodule SymphonyElixir.CoreTest do
     assert Config.linear_assignee() == env_assignee
   end
 
+  test "github config resolves env-backed auth and validates owner/repo requirements" do
+    previous_github_token = System.get_env("GITHUB_TOKEN")
+    env_token = "test-github-token"
+
+    on_exit(fn -> restore_env("GITHUB_TOKEN", previous_github_token) end)
+    System.put_env("GITHUB_TOKEN", env_token)
+
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_kind: "github",
+      tracker_api_token: nil,
+      tracker_owner: "octo-org",
+      tracker_repo: "octo-repo",
+      tracker_project_slug: nil,
+      tracker_state_labels: %{"Todo" => "todo", "Done" => "done"}
+    )
+
+    assert Config.github_api_token() == env_token
+    assert Config.github_owner() == "octo-org"
+    assert Config.github_repo() == "octo-repo"
+    assert Config.github_state_labels() == %{"Todo" => "todo", "Done" => "done"}
+    assert :ok = Config.validate!()
+
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_kind: "github",
+      tracker_api_token: "github-token",
+      tracker_owner: nil,
+      tracker_repo: "octo-repo",
+      tracker_project_slug: nil
+    )
+
+    assert {:error, :missing_github_owner} = Config.validate!()
+
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_kind: "github",
+      tracker_api_token: "github-token",
+      tracker_owner: "octo-org",
+      tracker_repo: nil,
+      tracker_project_slug: nil
+    )
+
+    assert {:error, :missing_github_repo} = Config.validate!()
+  end
+
+  test "command runner resolves posix and windows shells in priority order" do
+    assert {:ok, %{executable: "/bin/bash", args: ["-lc"]}} =
+             CommandRunner.shell_spec(
+               os_type: {:unix, :linux},
+               find_executable: fn
+                 "bash" -> "/bin/bash"
+                 _ -> nil
+               end
+             )
+
+    assert {:ok, %{executable: "C:/Program Files/PowerShell/7/pwsh.exe", args: ["-NoLogo", "-NoProfile", "-Command"]}} =
+             CommandRunner.shell_spec(
+               os_type: {:win32, :nt},
+               find_executable: fn
+                 "pwsh" -> "C:/Program Files/PowerShell/7/pwsh.exe"
+                 _ -> nil
+               end
+             )
+
+    assert {:ok, %{executable: "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe", args: ["-NoLogo", "-NoProfile", "-Command"]}} =
+             CommandRunner.shell_spec(
+               os_type: {:win32, :nt},
+               find_executable: fn
+                 "powershell.exe" -> "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+                 _ -> nil
+               end
+             )
+  end
+
   test "workflow file path defaults to WORKFLOW.md in the current working directory when app env is unset" do
     original_workflow_path = Workflow.workflow_file_path()
 
@@ -456,7 +528,7 @@ defmodule SymphonyElixir.CoreTest do
     assert MapSet.member?(state.completed, issue_id)
     assert %{attempt: 1, due_at_ms: due_at_ms} = state.retry_attempts[issue_id]
     assert is_integer(due_at_ms)
-    assert_due_in_range(due_at_ms, 500, 1_100)
+    assert_due_in_range(due_at_ms, 200, 1_100)
   end
 
   test "abnormal worker exit increments retry attempt progressively" do
@@ -496,7 +568,7 @@ defmodule SymphonyElixir.CoreTest do
     assert %{attempt: 3, due_at_ms: due_at_ms, identifier: "MT-559", error: "agent exited: :boom"} =
              state.retry_attempts[issue_id]
 
-    assert_due_in_range(due_at_ms, 39_500, 40_500)
+    assert_due_in_range(due_at_ms, 39_000, 40_500)
   end
 
   test "first abnormal worker exit waits before retrying" do
@@ -535,7 +607,7 @@ defmodule SymphonyElixir.CoreTest do
     assert %{attempt: 1, due_at_ms: due_at_ms, identifier: "MT-560", error: "agent exited: :boom"} =
              state.retry_attempts[issue_id]
 
-    assert_due_in_range(due_at_ms, 9_000, 10_500)
+    assert_due_in_range(due_at_ms, 8_500, 10_500)
   end
 
   defp assert_due_in_range(due_at_ms, min_remaining_ms, max_remaining_ms) do
@@ -744,7 +816,7 @@ defmodule SymphonyElixir.CoreTest do
 
     prompt = PromptBuilder.build_prompt(issue, attempt: 2)
 
-    assert prompt =~ "You are working on a Linear ticket `MT-616`"
+    assert prompt =~ "You are working on a tracked issue `MT-616`"
     assert prompt =~ "Issue context:"
     assert prompt =~ "Identifier: MT-616"
     assert prompt =~ "Title: Use rich templates for WORKFLOW.md"

@@ -144,14 +144,13 @@ defmodule SymphonyElixir.Codex.AppServer do
   defp validate_workspace_cwd(workspace) when is_binary(workspace) do
     workspace_path = Path.expand(workspace)
     workspace_root = Path.expand(Config.workspace_root())
-
-    root_prefix = workspace_root <> "/"
+    relative_workspace = Path.relative_to(workspace_path, workspace_root)
 
     cond do
       workspace_path == workspace_root ->
         {:error, {:invalid_workspace_cwd, :workspace_root, workspace_path}}
 
-      not String.starts_with?(workspace_path <> "/", root_prefix) ->
+      workspace_outside_root?(relative_workspace, workspace_path) ->
         {:error, {:invalid_workspace_cwd, :outside_workspace_root, workspace_path, workspace_root}}
 
       true ->
@@ -160,26 +159,13 @@ defmodule SymphonyElixir.Codex.AppServer do
   end
 
   defp start_port(workspace) do
-    executable = System.find_executable("bash")
+    SymphonyElixir.CommandRunner.open_port(Config.codex_command(), cd: workspace, line: @port_line_bytes)
+  end
 
-    if is_nil(executable) do
-      {:error, :bash_not_found}
-    else
-      port =
-        Port.open(
-          {:spawn_executable, String.to_charlist(executable)},
-          [
-            :binary,
-            :exit_status,
-            :stderr_to_stdout,
-            args: [~c"-lc", String.to_charlist(Config.codex_command())],
-            cd: String.to_charlist(workspace),
-            line: @port_line_bytes
-          ]
-        )
-
-      {:ok, port}
-    end
+  defp workspace_outside_root?(relative_workspace, workspace_path) do
+    relative_workspace == workspace_path or
+      Path.type(relative_workspace) == :absolute or
+      Enum.any?(Path.split(relative_workspace), &(&1 == ".."))
   end
 
   defp port_metadata(port) when is_port(port) do

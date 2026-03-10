@@ -4,6 +4,7 @@ defmodule SymphonyElixir.Workspace do
   """
 
   require Logger
+  alias SymphonyElixir.CommandRunner
   alias SymphonyElixir.Config
 
   @excluded_entries MapSet.new([".elixir_ls", "tmp"])
@@ -170,12 +171,16 @@ defmodule SymphonyElixir.Workspace do
 
     task =
       Task.async(fn ->
-        System.cmd("sh", ["-lc", command], cd: workspace, stderr_to_stdout: true)
+        CommandRunner.system_cmd(command, cd: workspace)
       end)
 
     case Task.yield(task, timeout_ms) do
-      {:ok, cmd_result} ->
+      {:ok, {:ok, cmd_result}} ->
         handle_hook_command_result(cmd_result, workspace, issue_context, hook_name)
+
+      {:ok, {:error, :shell_not_found}} ->
+        Logger.warning("Workspace hook failed hook=#{hook_name} #{issue_log_context(issue_context)} workspace=#{workspace} reason=shell_not_found")
+        {:error, {:workspace_hook_failed, hook_name, :shell_not_found, ""}}
 
       nil ->
         Task.shutdown(task, :brutal_kill)
@@ -213,18 +218,24 @@ defmodule SymphonyElixir.Workspace do
   defp validate_workspace_path(workspace) when is_binary(workspace) do
     expanded_workspace = Path.expand(workspace)
     root = Path.expand(Config.workspace_root())
-    root_prefix = root <> "/"
+    relative_workspace = Path.relative_to(expanded_workspace, root)
 
     cond do
       expanded_workspace == root ->
         {:error, {:workspace_equals_root, expanded_workspace, root}}
 
-      String.starts_with?(expanded_workspace <> "/", root_prefix) ->
-        ensure_no_symlink_components(expanded_workspace, root)
+      workspace_outside_root?(relative_workspace, expanded_workspace) ->
+        {:error, {:workspace_outside_root, expanded_workspace, root}}
 
       true ->
-        {:error, {:workspace_outside_root, expanded_workspace, root}}
+        ensure_no_symlink_components(Path.join(root, relative_workspace), root)
     end
+  end
+
+  defp workspace_outside_root?(relative_workspace, expanded_workspace) do
+    relative_workspace == expanded_workspace or
+      Path.type(relative_workspace) == :absolute or
+      Enum.any?(Path.split(relative_workspace), &(&1 == ".."))
   end
 
   defp ensure_no_symlink_components(workspace, root) do

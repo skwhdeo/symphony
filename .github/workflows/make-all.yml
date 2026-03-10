@@ -7,7 +7,7 @@ on:
       - main
 
 jobs:
-  make-all:
+  make-all-ubuntu:
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -36,3 +36,37 @@ jobs:
 
       - name: Verify make all
         run: make all
+
+  windows-powershell-smoke:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: elixir
+        shell: pwsh
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up mise tools
+        uses: jdx/mise-action@v3
+        with:
+          install: true
+          cache: true
+          working_directory: elixir
+
+      - name: Cache deps and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            elixir/deps
+            elixir/_build
+          key: ${{ runner.os }}-mix-${{ hashFiles('elixir/mix.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-mix-
+
+      - name: Verify PowerShell path
+        run: |
+          mix setup
+          mix build
+          mix test
