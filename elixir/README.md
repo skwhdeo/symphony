@@ -13,15 +13,16 @@ This directory contains the current Elixir/OTP implementation of Symphony, based
 
 ## How it works
 
-1. Polls Linear for candidate work
+1. Polls the configured tracker for candidate work (`linear` today, or `github` when GitHub Issues support is configured)
 2. Creates an isolated workspace per issue
 3. Launches Codex in [App Server mode](https://developers.openai.com/codex/app-server/) inside the
    workspace
 4. Sends a workflow prompt to Codex
 5. Keeps Codex working on the issue until the work is done
 
-During app-server sessions, Symphony also serves a client-side `linear_graphql` tool so that repo
-skills can make raw Linear GraphQL calls.
+During app-server sessions, Symphony can also serve tracker-scoped client tools so repo skills can
+update the active issue without storing extra credentials in the workspace. Linear workflows use
+`linear_graphql`; GitHub Issues workflows use the repo-scoped `github_issue_api` path documented below.
 
 If a claimed issue moves to a terminal state (`Done`, `Closed`, `Cancelled`, or `Duplicate`),
 Symphony stops the active agent for that issue and cleans up matching workspaces.
@@ -30,18 +31,23 @@ Symphony stops the active agent for that issue and cleans up matching workspaces
 
 1. Make sure your codebase is set up to work well with agents: see
    [Harness engineering](https://openai.com/index/harness-engineering/).
-2. Get a new personal token in Linear via Settings → Security & access → Personal API keys, and
-   set it as the `LINEAR_API_KEY` environment variable.
+2. Choose your tracker and export the matching token.
+   - **Linear:** create a personal token in Linear via Settings → Security & access → Personal API
+     keys, then export `LINEAR_API_KEY`.
+   - **GitHub Issues:** create a fine-grained GitHub token with issue read/write access, then export
+     `GITHUB_TOKEN`.
 3. Copy this directory's `WORKFLOW.md` to your repo.
-4. Optionally copy the `commit`, `push`, `pull`, `land`, and `linear` skills to your repo.
-   - The `linear` skill expects Symphony's `linear_graphql` app-server tool for raw Linear GraphQL
+4. Optionally copy the `commit`, `push`, `pull`, `land`, and tracker skill(s) to your repo.
+   - Use the `linear` skill with Symphony's `linear_graphql` app-server tool for Linear GraphQL
      operations such as comment editing or upload flows.
+   - Use the `github-issues` skill with Symphony's repo-scoped `github_issue_api` tool for GitHub Issues
+     workpads, comments, and label/state transitions.
 5. Customize the copied `WORKFLOW.md` file for your project.
-   - To get your project's slug, right-click the project and copy its URL. The slug is part of the
-     URL.
-   - When creating a workflow based on this repo, note that it depends on non-standard Linear
-     issue statuses: "Rework", "Human Review", and "Merging". You can customize them in
-     Team Settings → Workflow in Linear.
+   - **Linear:** set `tracker.project_slug` and make sure your workflow states match your Linear
+     team configuration.
+   - **GitHub Issues:** set `tracker.owner`, `tracker.repo`, and `tracker.state_labels` so Symphony
+     can map workflow states like `Todo`, `In Progress`, `Human Review`, `Rework`, and `Merging`
+     onto GitHub labels.
 6. Follow the instructions below to install the required runtime dependencies and start the service.
 
 ## Prerequisites
@@ -55,6 +61,8 @@ mise exec -- elixir --version
 
 ## Run
 
+### Bash / zsh
+
 ```bash
 git clone https://github.com/openai/symphony
 cd symphony/elixir
@@ -64,6 +72,20 @@ mise exec -- mix setup
 mise exec -- mix build
 mise exec -- ./bin/symphony ./WORKFLOW.md
 ```
+
+### Windows PowerShell
+
+```powershell
+git clone https://github.com/openai/symphony
+Set-Location symphony/elixir
+mise trust
+mise install
+mise exec -- mix setup
+mise exec -- mix build
+mise exec -- .\bin\symphony.exe .\WORKFLOW.md
+```
+If your local escript build emits `symphony` instead of `symphony.exe`, run the matching file from `.\bin\`.
+
 
 ## Configuration
 
@@ -83,7 +105,7 @@ Optional flags:
 The `WORKFLOW.md` file uses YAML front matter for configuration, plus a Markdown body used as the
 Codex session prompt.
 
-Minimal example:
+### Linear example
 
 ```md
 ---
@@ -102,7 +124,49 @@ codex:
   command: codex app-server
 ---
 
-You are working on a Linear issue {{ issue.identifier }}.
+You are working on a tracked issue {{ issue.identifier }}.
+
+Title: {{ issue.title }} Body: {{ issue.description }}
+```
+
+### GitHub Issues example
+
+```md
+---
+tracker:
+  kind: github
+  owner: your-org
+  repo: your-repo
+  api_key: $GITHUB_TOKEN
+  active_states:
+    - Todo
+    - In Progress
+    - Rework
+    - Merging
+  terminal_states:
+    - Done
+    - Cancelled
+    - Duplicate
+  state_labels:
+    Todo: status:todo
+    In Progress: status:in-progress
+    Human Review: status:human-review
+    Rework: status:rework
+    Merging: status:merging
+    Done: status:done
+workspace:
+  root: ~/code/workspaces
+hooks:
+  after_create: |
+    git clone git@github.com:your-org/your-repo.git .
+agent:
+  max_concurrent_agents: 10
+  max_turns: 20
+codex:
+  command: codex app-server
+---
+
+You are working on a tracked issue {{ issue.identifier }}.
 
 Title: {{ issue.title }} Body: {{ issue.description }}
 ```
@@ -126,7 +190,7 @@ Notes:
   `git clone ... .` there, along with any other setup commands you need.
 - If a hook needs `mise exec` inside a freshly cloned workspace, trust the repo config and fetch
   the project dependencies in `hooks.after_create` before invoking `mise` later from other hooks.
-- `tracker.api_key` reads from `LINEAR_API_KEY` when unset or when value is `$LINEAR_API_KEY`.
+- `tracker.api_key` reads from `LINEAR_API_KEY` when `tracker.kind: linear` and from `GITHUB_TOKEN` when `tracker.kind: github` if the field is omitted or references the matching env var.
 - For path values, `~` is expanded to the home directory.
 - For env-backed path values, use `$VAR`. `workspace.root` resolves `$VAR` before path handling,
   while `codex.command` stays a shell command string and any `$VAR` expansion there happens in the
@@ -140,6 +204,18 @@ workspace:
 hooks:
   after_create: |
     git clone --depth 1 "$SOURCE_REPO_URL" .
+codex:
+  command: "$CODEX_BIN app-server --model gpt-5.3-codex"
+```
+
+```yaml
+tracker:
+  kind: github
+  api_key: $GITHUB_TOKEN
+  owner: your-org
+  repo: your-repo
+workspace:
+  root: $SYMPHONY_WORKSPACE_ROOT
 codex:
   command: "$CODEX_BIN app-server --model gpt-5.3-codex"
 ```
@@ -166,8 +242,18 @@ The observability UI now runs on a minimal Phoenix stack:
 
 ## Testing
 
+### Linux / macOS
+
 ```bash
 make all
+```
+
+### Windows PowerShell
+
+```powershell
+mise exec -- mix setup
+mise exec -- mix build
+mise exec -- mix test
 ```
 
 ## FAQ
